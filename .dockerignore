@@ -1,0 +1,11 @@
+__pycache__
+*.pyc
+.git
+.gitignore
+data/raw/*.csv
+notebooks/
+*.md
+.env
+venv/
+env/
+.DS_Store

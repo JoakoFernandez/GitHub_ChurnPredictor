@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual Environment
+venv/
+env/
+
+# Project specific
+data/raw/*.csv
+model.pkl
+imputer.pkl
+!data/raw/.gitkeep
