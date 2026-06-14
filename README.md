@@ -43,8 +43,11 @@ docker-compose up --build
 
 ```bash
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
+
+> `model.pkl` is committed to the repo, so the model is ready to use out of the box.
+> If you want to retrain, run the notebook (`notebooks/eda_and_selection.ipynb`).
 
 ## API Endpoints
 
