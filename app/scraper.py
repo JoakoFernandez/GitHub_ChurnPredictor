@@ -2,113 +2,128 @@ import requests
 import time
 import pandas as pd
 import os
+import json
 from datetime import datetime, timezone
 
 GITHUB_API = "https://api.github.com"
 
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_CACHE_FILE = os.path.join(_PROJECT_ROOT, "data", "raw", "_scrape_cache.json")
 
-def _get_json(url, params=None):
-    """GET request with rate-limit awareness. Returns (json, headers) or (None, headers)."""
+
+def _rate_limited_get(url, params=None):
+    """GET with rate-limit awareness. Sleeps only when necessary."""
     headers = {"Accept": "application/vnd.github.v3+json"}
-    try:
-        resp = requests.get(url, headers=headers, params=params, timeout=15)
+    while True:
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=15)
+        except requests.exceptions.RequestException as e:
+            print(f"  Network error: {e}. Retrying in 10s ...")
+            time.sleep(10)
+            continue
+
         remaining = int(resp.headers.get("X-RateLimit-Remaining", 999))
+        reset_ts = int(resp.headers.get("X-RateLimit-Reset", time.time() + 3600))
+
+        # 429 / 403 when rate limited
+        if resp.status_code in (429, 403) and remaining == 0:
+            wait = max(reset_ts - int(time.time()) + 1, 5)
+            print(f"  Rate limited! Sleeping {wait}s ...")
+            time.sleep(wait)
+            continue
+
+        # Proactive coast if budget is tight
         if remaining < 5:
-            reset = int(resp.headers.get("X-RateLimit-Reset", time.time() + 60))
-            wait = max(reset - int(time.time()), 1)
-            print(f"  Rate limit low ({remaining} left). Sleeping {wait}s …")
-            time.sleep(wait + 1)
+            wait = max(reset_ts - int(time.time()) + 1, 5)
+            print(f"  Low budget ({remaining} left). Coasting {wait}s ...")
+            time.sleep(wait)
+            continue
+
+        # Transient server errors
+        if resp.status_code >= 500:
+            print(f"  Server error {resp.status_code}. Retrying in 10s ...")
+            time.sleep(10)
+            continue
+
         resp.raise_for_status()
-        return resp.json(), resp.headers
-    except requests.exceptions.RequestException as e:
-        print(f"  Request error: {e}")
-        return None, {}
+        return resp.json(), remaining, reset_ts
 
 
 def get_user_details(username):
-    url = f"{GITHUB_API}/users/{username}"
-    data, _ = _get_json(url)
+    data, _, _ = _rate_limited_get(f"{GITHUB_API}/users/{username}")
     return data
 
 
 def get_repos(username, per_page=100):
-    """Fetch ALL public repos for a user (paginated)."""
+    """Fetch repos (single page of 100)."""
     url = f"{GITHUB_API}/users/{username}/repos"
-    repos = []
-    page = 1
-    while True:
-        data, _ = _get_json(url, params={"per_page": per_page, "page": page})
-        if not data or len(data) == 0:
-            break
-        repos.extend(data)
-        if len(data) < per_page:
-            break
-        page += 1
-        time.sleep(1)
-    return repos
+    data, _, _ = _rate_limited_get(url, params={"per_page": per_page, "page": 1})
+    return data if data else []
 
 
-def get_recent_push_events(username, per_page=100):
-    """Fetch PushEvent timestamps from the user's public events feed.
-    This gives us *actual* commit-push dates rather than repo updated_at."""
-    url = f"{GITHUB_API}/users/{username}/events"
-    push_dates = []
-    page = 1
-    while page <= 3:  # max 3 pages = 300 events – enough for recency
-        data, _ = _get_json(url, params={"per_page": per_page, "page": page})
-        if not data or len(data) == 0:
-            break
-        for ev in data:
-            if ev.get("type") == "PushEvent":
-                push_dates.append(ev["created_at"])
-        page += 1
-        time.sleep(0.5)
-    return push_dates
+def _load_cache():
+    if os.path.exists(_CACHE_FILE):
+        with open(_CACHE_FILE, "r") as f:
+            return json.load(f)
+    return {}
+
+
+def _save_cache(cache):
+    os.makedirs(os.path.dirname(_CACHE_FILE), exist_ok=True)
+    with open(_CACHE_FILE, "w") as f:
+        json.dump(cache, f)
 
 
 def scrape_users(usernames, save_dir=None):
     """
-    Scrape a list of GitHub usernames. Returns a raw DataFrame.
-    Optionally saves to CSV in save_dir.
+    Scrape GitHub users using only 2 API calls per user
+    (user details + repos).  Last push date comes from the
+    repo-level ``pushed_at`` field, eliminating the need for
+    a separate Events API call.
+
+    15 users x 2 calls = 30 calls, well within the 60 req/hr limit.
     """
+    cache = _load_cache()
     results = []
 
     for i, username in enumerate(usernames):
-        if i > 0:
-            time.sleep(2)  # polite pacing
+        # Resume: skip already-scraped users
+        if username in cache:
+            print(f"[{i+1}/{len(usernames)}] {username} - from cache")
+            results.append(cache[username])
+            continue
 
-        print(f"[{i+1}/{len(usernames)}] Fetching {username} …")
+        print(f"[{i+1}/{len(usernames)}] Fetching {username} ...")
+
         user = get_user_details(username)
         if not user:
+            print(f"  Skipping {username} - no user data")
             continue
 
         repos = get_repos(username)
-        push_dates_raw = get_recent_push_events(username)
 
         total_stars = sum(r.get("stargazers_count", 0) for r in repos)
         total_forks = sum(r.get("forks_count", 0) for r in repos)
         repo_count = len(repos)
 
-        # Parse push dates
-        push_dates = []
-        for d in push_dates_raw:
-            try:
-                push_dates.append(datetime.fromisoformat(d.replace("Z", "+00:00")))
-            except Exception:
-                pass
-
-        # Determine the most-recent push across all repos (fallback: profile updated_at)
-        last_push = max(push_dates) if push_dates else None
-        if last_push is None:
-            # fallback to the most-recently-updated repo
-            if repos:
-                repo_updated = max(r.get("updated_at", "") for r in repos)
+        # Use pushed_at from repos as the last-push signal (avoids events API)
+        push_times = []
+        for r in repos:
+            pa = r.get("pushed_at")
+            if pa:
                 try:
-                    last_push = datetime.fromisoformat(repo_updated.replace("Z", "+00:00"))
+                    push_times.append(datetime.fromisoformat(pa.replace("Z", "+00:00")))
                 except Exception:
-                    last_push = None
+                    pass
 
-        # Per-repo details for richer features
+        last_push = max(push_times) if push_times else None
+        if last_push is None and repos:
+            repo_updated = max(r.get("updated_at", "") for r in repos)
+            try:
+                last_push = datetime.fromisoformat(repo_updated.replace("Z", "+00:00"))
+            except Exception:
+                last_push = None
+
         repo_stars = [r.get("stargazers_count", 0) for r in repos]
         repo_forks = [r.get("forks_count", 0) for r in repos]
         repo_sizes = [r.get("size", 0) for r in repos]
@@ -126,10 +141,16 @@ def scrape_users(usernames, save_dir=None):
             "max_stars_single_repo": max(repo_stars) if repo_stars else 0,
             "max_forks_single_repo": max(repo_forks) if repo_forks else 0,
             "total_repo_size_kb": sum(repo_sizes),
-            "push_event_count": len(push_dates),
+            "push_event_count": len(push_times),
             "last_push_date": last_push.isoformat() if last_push else None,
         }
         results.append(record)
+        cache[username] = record
+        _save_cache(cache)
+
+        # Small polite delay between users
+        if i < len(usernames) - 1 and username not in cache:
+            time.sleep(5)
 
     df = pd.DataFrame(results)
 
@@ -137,6 +158,6 @@ def scrape_users(usernames, save_dir=None):
         os.makedirs(save_dir, exist_ok=True)
         path = os.path.join(save_dir, "raw_users.csv")
         df.to_csv(path, index=False)
-        print(f"Saved raw data → {path}  ({len(df)} rows)")
+        print(f"Saved raw data -> {path}  ({len(df)} rows)")
 
     return df
