@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional
 from app.model import ChurnPredictor
-from app.recommender import SVDRecommender
+from app.recommender import EngagementRecommender
 from app.features import FEATURE_COLUMNS
 
 app = FastAPI(
@@ -30,14 +30,9 @@ except Exception as e:
     MODEL_LOADED = False
     print(f"WARNING: Model could not be loaded – {e}")
 
-# ── SVD Recommender loading ───────────────────────────────────────────
-recommender = SVDRecommender()
-try:
-    recommender.load_assets()
-    SVD_LOADED = True
-except Exception as e:
-    SVD_LOADED = False
-    print(f"WARNING: SVD recommender could not be loaded – {e}")
+# ── Engagement Recommender ──────────────────────────────────────────
+recommender = EngagementRecommender()
+RECOMMENDER_LOADED = True
 
 
 # ── Pydantic schema with auto-calculation ────────────────────────────
@@ -73,7 +68,12 @@ class UserFeatures(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def compute_derived_fields(self):
+    def validate_and_compute(self):
+        if self.days_since_last_push > self.days_since_account_created:
+            raise ValueError(
+                f"days_since_last_push ({self.days_since_last_push}) cannot exceed "
+                f"days_since_account_created ({self.days_since_account_created})"
+            )
         safe_days = max(self.days_since_account_created, 1)
         safe_repos = max(self.repo_count, 1)
         safe_forks = max(self.total_forks, 1)
@@ -97,46 +97,108 @@ async def health_check():
     return {
         "status": "OK" if MODEL_LOADED else "DEGRADED",
         "model_loaded": MODEL_LOADED,
-        "recommender_loaded": SVD_LOADED,
+        "recommender_loaded": RECOMMENDER_LOADED,
+    }
+
+
+def _run_predict(features: dict) -> dict:
+    """Shared prediction logic used by /predict and /recommend."""
+    if not MODEL_LOADED:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    prob = predictor.predict(features)
+    cleaned = {k: v for k, v in features.items() if v is not None}
+    return {
+        "churn_probability": round(prob, 4),
+        "prediction": "Yes" if prob > 0.5 else "No",
+        "features_used": cleaned,
     }
 
 
 @app.post("/predict")
 async def predict(data: UserFeatures):
-    if not MODEL_LOADED:
-        raise HTTPException(status_code=503, detail="Model not loaded")
     try:
-        features = data.model_dump()
-        prob = predictor.predict(features)
-        return {
-            "churn_probability": round(prob, 4),
-            "prediction": "Yes" if prob > 0.5 else "No",
-            "features_used": {k: v for k, v in features.items() if v is not None},
-        }
+        return _run_predict(data.model_dump())
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/predict")
+async def predict_get(
+    days_since_last_push: float,
+    days_since_account_created: float,
+    push_event_count: int,
+    repo_count: int,
+    total_stars: int,
+    total_forks: int,
+    total_repo_size_kb: int,
+    has_followers: int,
+    has_recent_activity: Optional[int] = None,
+):
+    try:
+        data = UserFeatures(
+            days_since_last_push=days_since_last_push,
+            days_since_account_created=days_since_account_created,
+            push_event_count=push_event_count,
+            repo_count=repo_count,
+            total_stars=total_stars,
+            total_forks=total_forks,
+            total_repo_size_kb=total_repo_size_kb,
+            has_followers=has_followers,
+            has_recent_activity=has_recent_activity,
+        )
+        return _run_predict(data.model_dump())
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/recommend")
-async def recommend(data: UserFeatures, top_n: int = 5):
-    if not MODEL_LOADED:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+async def recommend_post(data: UserFeatures):
     try:
         features = data.model_dump()
         prob = predictor.predict(features)
-        if prob < 0.5:
-            return {
-                "churn_probability": round(prob, 4),
-                "at_risk": False,
-                "recommendations": [],
-            }
-        if not SVD_LOADED:
-            raise HTTPException(status_code=503, detail="Recommender not loaded")
-        results = recommender.recommend(features, top_n=top_n)
+        recs = recommender.recommend(features, churn_prob=prob)
         return {
             "churn_probability": round(prob, 4),
-            "at_risk": True,
-            "recommendations": results,
+            "prediction": "Yes" if prob > 0.5 else "No",
+            "at_risk": prob >= 0.5,
+            "features_used": {k: v for k, v in features.items() if v is not None},
+            "recommendations": recs,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/recommend")
+async def recommend_get(
+    days_since_last_push: float = 0,
+    days_since_account_created: float = 0,
+    push_event_count: int = 0,
+    repo_count: int = 0,
+    total_stars: int = 0,
+    total_forks: int = 0,
+    total_repo_size_kb: int = 0,
+    has_followers: int = 0,
+):
+    try:
+        data = UserFeatures(
+            days_since_last_push=days_since_last_push,
+            days_since_account_created=days_since_account_created,
+            push_event_count=push_event_count,
+            repo_count=repo_count,
+            total_stars=total_stars,
+            total_forks=total_forks,
+            total_repo_size_kb=total_repo_size_kb,
+            has_followers=has_followers,
+        )
+        features = data.model_dump()
+        prob = predictor.predict(features)
+        recs = recommender.recommend(features, churn_prob=prob)
+        return {
+            "churn_probability": round(prob, 4),
+            "prediction": "Yes" if prob > 0.5 else "No",
+            "at_risk": prob >= 0.5,
+            "features_used": {k: v for k, v in features.items() if v is not None},
+            "recommendations": recs,
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -192,25 +254,28 @@ FORM_HTML = """<!DOCTYPE html>
     <div><label>Total Forks</label><input name="total_forks" type="number" min="0" value="50" required></div>
     <div><label>Total Repo Size (KB)</label><input name="total_repo_size_kb" type="number" min="0" value="5000" required></div>
     <div><label>Has Followers (0/1)</label><input name="has_followers" type="number" min="0" max="1" step="1" value="1"></div>
-    <button class="btn" type="submit">Predict</button>
+    <button class="btn" type="submit" id="predictBtn">Predict</button>
+    <button class="btn" type="button" id="recommendBtn" style="background:#1f6feb">Recommend</button>
   </form>
   <div id="result"></div>
   <div id="derived"></div>
+  <div id="recs"></div>
   <script>
-    document.getElementById('form').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      const data = {};
-      fd.forEach((v, k) => data[k] = Number(v));
-      const res = await fetch('/predict', {
+    async function callApi(endpoint, data) {
+      const res = await fetch('/' + endpoint, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(data)
       });
-      const json = await res.json();
+      return await res.json();
+    }
+
+    function renderResult(json, endpoint) {
       const resultDiv = document.getElementById('result');
       const derivedDiv = document.getElementById('derived');
-      if (res.ok) {
+      const recsDiv = document.getElementById('recs');
+      recsDiv.style.display = 'none';
+      if (json.churn_probability !== undefined) {
         const cls = json.prediction === 'Yes' ? 'yes' : 'no';
         resultDiv.innerHTML = `<p>Churn Probability: <strong>${(json.churn_probability * 100).toFixed(1)}%</strong></p>
                                <p>Prediction: <span class="${cls}">${json.prediction === 'Yes' ? 'CHURNED' : 'ACTIVE'}</span></p>`;
@@ -224,13 +289,43 @@ FORM_HTML = """<!DOCTYPE html>
             derivedDiv.style.display = 'block';
           }
         }
-      } else if (json.detail && Array.isArray(json.detail)) {
-        resultDiv.innerHTML = `<p style="color:#f85149">Validation error: ${json.detail.map(e => e.msg).join('; ')}</p>`;
-        resultDiv.style.display = 'block';
+        if (json.recommendations && json.recommendations.length > 0) {
+          const items = json.recommendations.map(r =>
+            `<div style="background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:0.75rem;margin-bottom:0.5rem">
+              <span style="display:inline-block;font-size:0.7rem;padding:0.15rem 0.4rem;border-radius:3px;
+                background:${r.priority === 'critical' ? '#f85149' : r.priority === 'high' ? '#d29922' : r.priority === 'medium' ? '#58a6ff' : r.priority === 'low' ? '#8b949e' : '#30363d'};
+                color:#fff;margin-right:0.5rem">${r.priority}</span>
+              <strong style="color:#58a6ff">${r.category}</strong>
+              <p style="margin:0.3rem 0 0;font-size:0.85rem;color:#c9d1d9">${r.suggestion}</p>
+            </div>`
+          ).join('');
+          recsDiv.innerHTML = `<h3 style="color:#58a6ff;margin:1.5rem 0 0.5rem">Engagement Recommendations</h3>${items}`;
+          recsDiv.style.display = 'block';
+        }
       } else {
-        resultDiv.innerHTML = `<p style="color:#f85149">Error: ${json.detail || 'Unknown error'}</p>`;
+        const msg = json.detail ? (Array.isArray(json.detail) ? json.detail.map(e => e.msg).join('; ') : json.detail) : 'Unknown error';
+        resultDiv.innerHTML = `<p style="color:#f85149">Error: ${msg}</p>`;
         resultDiv.style.display = 'block';
       }
+    }
+
+    function getFormData() {
+      const fd = new FormData(document.getElementById('form'));
+      const data = {};
+      fd.forEach((v, k) => data[k] = Number(v));
+      return data;
+    }
+
+    document.getElementById('predictBtn').addEventListener('click', async (e) => {
+      e.preventDefault();
+      const json = await callApi('predict', getFormData());
+      renderResult(json, 'predict');
+    });
+
+    document.getElementById('recommendBtn').addEventListener('click', async (e) => {
+      e.preventDefault();
+      const json = await callApi('recommend', getFormData());
+      renderResult(json, 'recommend');
     });
   </script>
 </body>
