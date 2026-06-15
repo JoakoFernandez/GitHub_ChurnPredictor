@@ -1,5 +1,7 @@
 # GitHub Churn Predictor — Analytical Report
 
+Github Link: https://github.com/JoakoFernandez/GitHub_ChurnPredictor.git 
+
 ## 1. Feature Selection: Why Methods Disagree and What It Means
 
 ### 1.1 The Four Selection Methods
