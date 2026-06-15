@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator, model_validator
 from typing import Optional
 from app.model import ChurnPredictor
+from app.recommender import SVDRecommender
 from app.features import FEATURE_COLUMNS
 
 app = FastAPI(
@@ -29,6 +30,15 @@ except Exception as e:
     MODEL_LOADED = False
     print(f"WARNING: Model could not be loaded – {e}")
 
+# ── SVD Recommender loading ───────────────────────────────────────────
+recommender = SVDRecommender()
+try:
+    recommender.load_assets()
+    SVD_LOADED = True
+except Exception as e:
+    SVD_LOADED = False
+    print(f"WARNING: SVD recommender could not be loaded – {e}")
+
 
 # ── Pydantic schema with auto-calculation ────────────────────────────
 class UserFeatures(BaseModel):
@@ -51,6 +61,10 @@ class UserFeatures(BaseModel):
     star_to_fork_ratio: Optional[float] = Field(default=None, ge=0)
     has_recent_activity: Optional[int] = Field(default=None, ge=0, le=1)
 
+    # Network / centrality fields (auto-calculated or default to 0)
+    degree_centrality: Optional[float] = Field(default=None, ge=0, le=1)
+    betweenness_centrality: Optional[float] = Field(default=None, ge=0, le=1)
+
     @field_validator("has_followers")
     @classmethod
     def binary_check(cls, v):
@@ -69,13 +83,22 @@ class UserFeatures(BaseModel):
         self.avg_stars_per_repo = round(self.total_stars / safe_repos, 4)
         self.star_to_fork_ratio = round(self.total_stars / safe_forks, 4)
         self.has_recent_activity = 1 if self.days_since_last_push <= 90 else 0
+        # Centrality defaults to 0 for single-user inference (graph not available)
+        if self.degree_centrality is None:
+            self.degree_centrality = 0.0
+        if self.betweenness_centrality is None:
+            self.betweenness_centrality = 0.0
         return self
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────
 @app.get("/health")
 async def health_check():
-    return {"status": "OK" if MODEL_LOADED else "DEGRADED", "model_loaded": MODEL_LOADED}
+    return {
+        "status": "OK" if MODEL_LOADED else "DEGRADED",
+        "model_loaded": MODEL_LOADED,
+        "recommender_loaded": SVD_LOADED,
+    }
 
 
 @app.post("/predict")
@@ -89,6 +112,31 @@ async def predict(data: UserFeatures):
             "churn_probability": round(prob, 4),
             "prediction": "Yes" if prob > 0.5 else "No",
             "features_used": {k: v for k, v in features.items() if v is not None},
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/recommend")
+async def recommend(data: UserFeatures, top_n: int = 5):
+    if not MODEL_LOADED:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    try:
+        features = data.model_dump()
+        prob = predictor.predict(features)
+        if prob < 0.5:
+            return {
+                "churn_probability": round(prob, 4),
+                "at_risk": False,
+                "recommendations": [],
+            }
+        if not SVD_LOADED:
+            raise HTTPException(status_code=503, detail="Recommender not loaded")
+        results = recommender.recommend(features, top_n=top_n)
+        return {
+            "churn_probability": round(prob, 4),
+            "at_risk": True,
+            "recommendations": results,
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

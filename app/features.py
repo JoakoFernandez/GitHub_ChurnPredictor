@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 # ---------------------------------------------------------------------------
 # Feature engineering pipeline.
 #
-# Domains : Recency, Frequency, Magnitude
-# Types   : Time-based, Aggregation, Ratio, Binary/Categorical
-# Target  : 14 features (>= 8 required, <= 16 cap)
+# Domains : Recency, Frequency, Magnitude, Network
+# Types   : Time-based, Aggregation, Ratio, Binary/Categorical, Graph
+# Target  : 16 features (>= 8 required, <= 16 cap)
 # ---------------------------------------------------------------------------
 
 # Canonical column order used everywhere (training, inference, API input)
@@ -32,6 +32,9 @@ FEATURE_COLUMNS = [
     # --- Binary / categorical ---
     "has_recent_activity",
     "has_followers",
+    # --- Network / graph features (centrality) ---
+    "degree_centrality",
+    "betweenness_centrality",
 ]
 
 
@@ -95,6 +98,12 @@ def engineer_features(raw_df: pd.DataFrame) -> pd.DataFrame:
     # ── Binary / categorical ──────────────────────────────────────────
     df["has_recent_activity"] = (df["days_since_last_push"] <= 90).astype(int)
     df["has_followers"] = (df["followers"].fillna(0) > 0).astype(int)
+
+    # ── Network / graph features ──────────────────────────────────────
+    # Centrality values are pre-computed in the notebook from the user
+    # network graph.  If absent (e.g. single-user inference) default to 0.
+    df["degree_centrality"] = df.get("degree_centrality", pd.Series(0.0, index=df.index))
+    df["betweenness_centrality"] = df.get("betweenness_centrality", pd.Series(0.0, index=df.index))
 
     # ── Drop helper columns ───────────────────────────────────────────
     out = df[FEATURE_COLUMNS].copy()

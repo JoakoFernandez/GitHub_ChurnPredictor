@@ -1,0 +1,68 @@
+{
+  "Original 14 features": {
+    "n_features": 14,
+    "cv_mean": 1.0,
+    "cv_std": 0.0,
+    "train_acc": 1.0,
+    "test_acc": 1.0,
+    "top_features": [
+      {
+        "feature": "days_since_last_push",
+        "importance": 0.2894
+      },
+      {
+        "feature": "has_recent_activity",
+        "importance": 0.2793
+      },
+      {
+        "feature": "days_since_account_created",
+        "importance": 0.0996
+      },
+      {
+        "feature": "star_to_fork_ratio",
+        "importance": 0.0784
+      },
+      {
+        "feature": "repos_per_year_of_account_life",
+        "importance": 0.0405
+      }
+    ]
+  },
+  "16 features + PCA": {
+    "n_features": 16,
+    "cv_mean": 0.9333333333333332,
+    "cv_std": 0.13333333333333336,
+    "train_acc": 1.0,
+    "test_acc": 1.0,
+    "n_components_pca": 6
+  },
+  "16 features, no PCA": {
+    "n_features": 16,
+    "cv_mean": 1.0,
+    "cv_std": 0.0,
+    "train_acc": 1.0,
+    "test_acc": 1.0,
+    "top_features": [
+      {
+        "feature": "has_recent_activity",
+        "importance": 0.3272
+      },
+      {
+        "feature": "days_since_last_push",
+        "importance": 0.2616
+      },
+      {
+        "feature": "days_since_account_created",
+        "importance": 0.0687
+      },
+      {
+        "feature": "total_repo_size_kb",
+        "importance": 0.0553
+      },
+      {
+        "feature": "pushes_per_day_of_account_life",
+        "importance": 0.0503
+      }
+    ]
+  }
+}

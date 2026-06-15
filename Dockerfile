@@ -6,7 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
-COPY model.pkl .
+COPY model.pkl svd_model.pkl svd_scaler.pkl svd_metadata.pkl ./
 
 EXPOSE 8000
 
